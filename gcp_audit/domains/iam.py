@@ -30,72 +30,75 @@ def _parse_time(value: Optional[str]):
 async def _audit_project(project: str, builder: FindingBuilder) -> list[dict]:
     findings: list[dict] = []
 
-    policy = await run_gcloud([
-        "projects", "get-iam-policy", project, "--format=json",
-    ]) or {}
-    bindings = policy.get("bindings", []) or []
-
     # Track which service accounts were flagged for a privileged role, so we
     # can check PAM coverage for exactly those (role, service account) pairs.
     flagged_sa_roles: dict[str, set[str]] = {}
 
-    for binding in bindings:
-        role = binding.get("role")
-        members = binding.get("members", []) or []
+    policy = await run_gcloud([
+        "projects", "get-iam-policy", project, "--format=json",
+    ])
+    if policy is not None:
+        bindings = policy.get("bindings", []) or []
 
-        if role in USER_SCOPED_ROLES:
-            offenders = [m for m in members if m.startswith("user:")]
-        elif role in OVERPRIVILEGED_ROLES:
-            offenders = members
-        else:
-            continue
+        for binding in bindings:
+            role = binding.get("role")
+            members = binding.get("members", []) or []
 
-        for member in offenders:
-            tags = None
-            if member.startswith("serviceAccount:"):
-                email = member.split(":", 1)[1]
-                tags = [f"service-account:{email}"]
-                flagged_sa_roles.setdefault(email, set()).add(role)
+            if role in USER_SCOPED_ROLES:
+                offenders = [m for m in members if m.startswith("user:")]
+            elif role in OVERPRIVILEGED_ROLES:
+                offenders = members
+            else:
+                continue
 
-            findings.append(builder.build(
-                domain=DOMAIN, severity="high", project=project,
-                resource=member,
-                detail=f"'{member}' holds '{role}' at project level.",
-                remediation=f"Downscope '{member}' to the minimum roles required instead of '{role}'.",
-                cross_domain_tags=tags,
-            ))
+            for member in offenders:
+                tags = None
+                if member.startswith("serviceAccount:"):
+                    email = member.split(":", 1)[1]
+                    tags = [f"service-account:{email}"]
+                    flagged_sa_roles.setdefault(email, set()).add(role)
+
+                findings.append(builder.build(
+                    domain=DOMAIN, severity="high", project=project,
+                    resource=member,
+                    detail=f"'{member}' holds '{role}' at project level.",
+                    remediation=f"Downscope '{member}' to the minimum roles required instead of '{role}'.",
+                    cross_domain_tags=tags,
+                ))
 
     service_accounts = await run_gcloud([
         "iam", "service-accounts", "list",
         f"--project={project}", "--format=json(email,disabled)",
-    ]) or []
+    ])
 
     now = datetime.now(timezone.utc)
-    for sa in service_accounts:
-        email = sa.get("email")
-        if not email or sa.get("disabled"):
-            continue
-        keys = await run_gcloud([
-            "iam", "service-accounts", "keys", "list",
-            f"--iam-account={email}", "--managed-by=user",
-            "--format=json(name,validAfterTime,validBeforeTime)",
-        ]) or []
-        for key in keys:
-            created = _parse_time(key.get("validAfterTime"))
-            if not created:
+    if service_accounts is not None:
+        for sa in service_accounts:
+            email = sa.get("email")
+            if not email or sa.get("disabled"):
                 continue
-            age_days = (now - created).days
-            if age_days >= KEY_AGE_THRESHOLD_DAYS:
-                findings.append(builder.build(
-                    domain=DOMAIN, severity="high", project=project,
-                    resource=email,
-                    detail=(
-                        f"User-managed key is {age_days} days old "
-                        f"(threshold: {KEY_AGE_THRESHOLD_DAYS} days)."
-                    ),
-                    remediation="Rotate the key and migrate to Workload Identity Federation where possible.",
-                    cross_domain_tags=[f"service-account:{email}"],
-                ))
+            keys = await run_gcloud([
+                "iam", "service-accounts", "keys", "list",
+                f"--iam-account={email}", "--managed-by=user",
+                "--format=json(name,validAfterTime,validBeforeTime)",
+            ])
+            if keys is not None:
+                for key in keys:
+                    created = _parse_time(key.get("validAfterTime"))
+                    if not created:
+                        continue
+                    age_days = (now - created).days
+                    if age_days >= KEY_AGE_THRESHOLD_DAYS:
+                        findings.append(builder.build(
+                            domain=DOMAIN, severity="high", project=project,
+                            resource=email,
+                            detail=(
+                                f"User-managed key is {age_days} days old "
+                                f"(threshold: {KEY_AGE_THRESHOLD_DAYS} days)."
+                            ),
+                            remediation="Rotate the key and migrate to Workload Identity Federation where possible.",
+                            cross_domain_tags=[f"service-account:{email}"],
+                        ))
 
     # PAM entitlement coverage for the privileged roles flagged above.
     entitlements = await run_gcloud([
@@ -104,7 +107,7 @@ async def _audit_project(project: str, builder: FindingBuilder) -> list[dict]:
         "--format=json(name,privilegedAccess,maxRequestDuration,eligibleUsers)",
     ])
     covered_roles: set[str] = set()
-    if entitlements:
+    if entitlements is not None:
         for entitlement in entitlements:
             access = entitlement.get("privilegedAccess") or {}
             role = (access.get("gcpIamAccess") or {}).get("role")
@@ -134,5 +137,9 @@ async def audit(projects: list[str], regions: list[str]) -> dict:
         "domain": DOMAIN,
         "projects_audited": projects,
         "severity_counts": builder.severity_counts(findings),
+        "processed_count": builder.processed_count,
+        "failed_count": builder.failed_count,
+        "processed_count": builder.processed_count,
+        "failed_count": builder.failed_count,
         "findings": findings,
     }
